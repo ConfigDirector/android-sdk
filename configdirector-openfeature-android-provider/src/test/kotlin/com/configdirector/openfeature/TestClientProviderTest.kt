@@ -84,7 +84,7 @@ class TestClientProviderTest {
         provider.initialize(proContext)
 
         assertThat(provider.getStringEvaluation("welcome-message", "fallback", null).variant)
-            .isEqualTo("3p5AqSKttaVpRHqgl9liXU")
+            .isEqualTo("3wvChSvmiorCdhUeQVd5Wu")
     }
 
     @Test

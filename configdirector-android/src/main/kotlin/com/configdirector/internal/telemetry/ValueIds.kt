@@ -14,7 +14,7 @@ private const val HALF = 32
  * alphabet, the same zero padding.
  */
 internal fun valueIdFor(value: String): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
+    val digest = MessageDigest.getInstance("SHA-384").digest(value.toByteArray())
     return base62(bigEndian(digest, 0), bigEndian(digest, Long.SIZE_BYTES))
 }
 

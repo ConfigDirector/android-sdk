@@ -34,7 +34,7 @@ internal fun planCaching(
         return CachingPlan.KeepNothing
     }
 
-    val clientSdkKeyDigest = sha256HexDigest(clientSdkKey)
+    val clientSdkKeyDigest = sha384HexDigest(clientSdkKey)
     val provider = caching.provider ?: platformProvider(clientSdkKeyDigest) ?: run {
         logger.debug { "No values are kept on the device: this platform has no store for them" }
         return CachingPlan.KeepNothing
@@ -42,8 +42,8 @@ internal fun planCaching(
     return CachingPlan.KeepValues(CachedValuesStore(provider, clientSdkKeyDigest, instanceId, logger))
 }
 
-private fun sha256HexDigest(text: String): String =
-    MessageDigest.getInstance("SHA-256")
+private fun sha384HexDigest(text: String): String =
+    MessageDigest.getInstance("SHA-384")
         .digest(text.toByteArray(Charsets.UTF_8))
         .joinToString("") { byte -> "%02x".format(byte) }
 

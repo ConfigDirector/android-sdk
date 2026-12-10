@@ -24,7 +24,8 @@ import org.robolectric.annotation.Config;
 public class CachedValuesJavaTest {
 
   private static final String CACHED_VALUES_KEY =
-      "cached-values:24913e1336d021b669358fca9ac7212a3a52d53f77b98dca11ecb0e4441ab498";
+      "cached-values:"
+          + "413a432c249a7e19dc13b66b45b49c7fade321156fada7d5e40a2e27962c232fb0a8bf9a3ea6fe841422933c8ee4a354";
 
   private final FakeSdkServer server = new FakeSdkServer();
   private final List<ConfigDirectorClient> clients = new CopyOnWriteArrayList<>();

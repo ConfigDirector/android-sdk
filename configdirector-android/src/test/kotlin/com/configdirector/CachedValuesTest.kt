@@ -653,8 +653,10 @@ class CachedValuesTest {
 }
 
 private const val CLIENT_SDK_KEY = "client-sdk-key"
-private const val CLIENT_SDK_KEY_DIGEST = "24913e1336d021b669358fca9ac7212a3a52d53f77b98dca11ecb0e4441ab498"
-private const val ANOTHER_CLIENT_SDK_KEY_DIGEST = "1b7c1cc1b967c42801d6886d061d42850d4a0fa49c5670403917512f9ccbde8b"
+private const val CLIENT_SDK_KEY_DIGEST =
+    "413a432c249a7e19dc13b66b45b49c7fade321156fada7d5e40a2e27962c232fb0a8bf9a3ea6fe841422933c8ee4a354"
+private const val ANOTHER_CLIENT_SDK_KEY_DIGEST =
+    "b849f119e99be3de3098a76d6897c112c0ef0740c6e5cd3caf491c2f334bf69fdea67b647a1ecc6d3c2b143a008a2047"
 private const val FIRST_FORMAT_ENTRY =
     """{"formatVersion":1,"clientSdkKey":"client-sdk-key","contextTag":{"contextKind":"user","contextId":"user-123"},""" +
         """"environmentId":"env-1","projectId":"project-1","configs":{"dark-mode":{"id":"dark-mode-id","key":"dark-mode",""" +

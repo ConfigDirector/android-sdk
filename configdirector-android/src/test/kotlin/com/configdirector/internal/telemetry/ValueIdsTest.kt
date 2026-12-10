@@ -6,14 +6,18 @@ import org.junit.Test
 class ValueIdsTest {
 
     // Derived from the algorithm every ConfigDirector SDK implements -- the first 16 bytes of the
-    // SHA-256 digest, base62, zero-padded to 22 -- rather than from this implementation, so the two
+    // SHA-384 digest, base62, zero-padded to 22 -- rather than from this implementation, so the two
     // agreeing means the port is right.
     private val knownIds = mapOf(
-        "" to "6ve2WrOl3mnciB6WIL2fIa",
-        "true" to "5WwjWyUjJCIPKe8JswMQVH",
-        """{"primary":"#101010"}""" to "5qnANxRDo77WQKTu3y85kW",
-        "a".repeat(600) to "5fN8d72HXaUK6VkcOwuKTN",
-        "Hello, Ada" to "3p5AqSKttaVpRHqgl9liXU",
+        "hello" to "2jbLiz7aDmQcrA8EuwSGIV",
+        "world" to "510G6Y2s0lTVeSansn7khQ",
+        "42" to "4MWzvhfJy9K7HJY1IKHSl4",
+        "" to "1iyAr03mEvQQNyxDk93bYY",
+        "no" to "0zj3oDvfmbUyN1CHCVyEBc",
+        "true" to "7NyQkwV2yqpKi2D2wmyeC6",
+        """{"primary":"#101010"}""" to "15QNwdfZkUXXoYNtlKMnXd",
+        "a".repeat(600) to "1IBxtswzgi8jnOLAD200nt",
+        "Hello, Ada" to "3wvChSvmiorCdhUeQVd5Wu",
     )
 
     @Test

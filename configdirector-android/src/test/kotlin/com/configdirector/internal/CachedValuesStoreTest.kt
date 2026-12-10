@@ -66,5 +66,6 @@ class CachedValuesStoreTest {
     }
 }
 
-private const val CLIENT_SDK_KEY_DIGEST = "24913e1336d021b669358fca9ac7212a3a52d53f77b98dca11ecb0e4441ab498"
+private const val CLIENT_SDK_KEY_DIGEST =
+    "413a432c249a7e19dc13b66b45b49c7fade321156fada7d5e40a2e27962c232fb0a8bf9a3ea6fe841422933c8ee4a354"
 private const val INSTANCE_ID = "11111111-1111-4111-8111-111111111111"

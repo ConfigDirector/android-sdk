@@ -66,7 +66,7 @@ internal class HttpEventReporter(
             droppedCount = report.snapshot.droppedCount,
         ).aggregated()
 
-        val outcome = send(payload(aggregatedEvaluations, report))
+        val outcome = send(boundedBodyOf(aggregatedEvaluations, report))
         if (outcome == ReportOutcome.FAILED_FATALLY) {
             stopped.set(true)
         }
@@ -77,7 +77,27 @@ internal class HttpEventReporter(
         stopped.set(true)
     }
 
-    private fun payload(aggregatedEvaluations: List<AggregatedEvent>, report: EventReport): String {
+    private fun boundedBodyOf(aggregatedEvaluations: List<AggregatedEvent>, report: EventReport): String {
+        val boundedReport =
+            boundTelemetryReport(aggregatedEvaluations, report.snapshot.droppedCount, EventReportWriter(report))
+        return when (boundedReport) {
+            is BoundedTelemetryReport.Whole -> boundedReport.body
+            is BoundedTelemetryReport.EntriesLeftOut -> {
+                options.logger.warn {
+                    "[EventReporter] The telemetry report reached the telemetry report size limit of " +
+                        "$TELEMETRY_REPORT_SIZE_LIMIT_BYTES bytes. ${boundedReport.evaluationsLeftOut} " +
+                        "evaluations were not reported."
+                }
+                boundedReport.body
+            }
+        }
+    }
+
+    private fun payload(
+        aggregatedEvaluations: List<AggregatedEvent>,
+        droppedEvaluationCount: Int,
+        report: EventReport,
+    ): String {
         val evaluations = JSONArray().apply { aggregatedEvaluations.forEach { put(it.toJson()) } }
         val invalidContextSubmissions =
             JSONArray().apply { report.invalidContextSubmissionSummaries.forEach { put(it.toJson()) } }
@@ -95,7 +115,7 @@ internal class HttpEventReporter(
             )
             .put(
                 "droppedEvents",
-                JSONObject().put("evaluatedConfig", report.snapshot.droppedCount),
+                JSONObject().put("evaluatedConfig", droppedEvaluationCount),
             )
             .toString()
 
@@ -104,6 +124,13 @@ internal class HttpEventReporter(
 
     private fun discreteEventsJsonText(report: EventReport): String =
         report.trackedEvents.joinToString(",", "{\"trackedEvents\":[", "]}") { it.toJsonText() }
+
+    private inner class EventReportWriter(private val report: EventReport) : TelemetryReportWriter {
+        override fun evaluationJsonOf(evaluation: AggregatedEvent): String = evaluation.toJson().toString()
+
+        override fun bodyOf(evaluations: List<AggregatedEvent>, droppedEvaluationCount: Int): String =
+            payload(evaluations, droppedEvaluationCount, report)
+    }
 
     private suspend fun send(body: String): ReportOutcome {
         val request = Request.Builder()

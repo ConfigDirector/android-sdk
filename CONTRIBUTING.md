@@ -75,7 +75,9 @@ backgrounded. Tests that never build a client — the options, the context, the 
 queue, the provider's mappings — stay plain JVM tests. So do the testing tools' own tests, on
 purpose: a consumer's plain JVM test is the first place the test client has to work, and that suite
 is what proves it needs nothing from Android. The Compose bindings' tests cover a composable over a
-test client, which is what a consumer's Compose test looks like.
+test client, which is what a consumer's Compose test looks like. A test of a request body's exact
+bytes runs under Robolectric even when it builds no client, because the framework's `org.json` is
+what ships, and the `org.json:json` a plain JVM test uses orders keys and escapes `/` differently.
 
 The samples are tested the way a consumer tests an app: through the testing tools, as a
 `testImplementation` dependency on the released `com.configdirector:android-sdk-testing`, which

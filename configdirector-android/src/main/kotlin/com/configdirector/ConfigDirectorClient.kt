@@ -15,6 +15,7 @@ import com.configdirector.internal.lifecycle.NoLifecycleObserver
 import com.configdirector.internal.planCaching
 import com.configdirector.internal.planConnection
 import com.configdirector.internal.transport.ConnectionFailedException
+import com.configdirector.internal.transport.ConnectionRejectedException
 import com.configdirector.internal.transport.OfflineTransport
 import com.configdirector.internal.transport.PollingTransport
 import com.configdirector.internal.transport.StreamingTransport
@@ -23,6 +24,7 @@ import com.configdirector.internal.telemetry.DiscardingTelemetryClient
 import com.configdirector.internal.telemetry.HttpEventReporter
 import com.configdirector.internal.telemetry.TelemetryClient
 import com.configdirector.internal.telemetry.TelemetryEventCollector
+import com.configdirector.internal.telemetry.TelemetryOptions
 import com.configdirector.internal.telemetry.admitTrackedEvent
 import com.configdirector.internal.transport.TransportOptions
 import com.configdirector.internal.transport.sdkHttpClient
@@ -228,8 +230,8 @@ public class ConfigDirectorClient internal constructor(
      * kind or one over a size limit.
      *
      * This does not change the moment [updateContext] is called: configs are evaluated against the
-     * previous context until the connection for the new one succeeds or, if it times out, until the
-     * values for the new one arrive.
+     * previous context until the connection for the new one succeeds or, if it times out or
+     * ConfigDirector rejects it, until the values for the new one arrive.
      */
     public val context: ConfigDirectorContext?
         get() = store.context
@@ -246,9 +248,10 @@ public class ConfigDirectorClient internal constructor(
      * Whether the client is trying to get its very first config state from the server. It is false
      * on creation, becomes true when [initialize] is called on a client that has never received
      * config state, stays true through timeouts and retries, and becomes false when the first config
-     * state arrives, when an unrecoverable connection error stops the retries, or on [close].
-     * [updateContext] and [resumeNetwork] never set it, and once config state has been received it
-     * is never true again.
+     * state arrives, when ConfigDirector rejects the connection (a 4xx answer other than 429, such as
+     * a 401 for a client SDK key it does not accept), or on [close]. After a rejected connection or
+     * poll the client keeps retrying while this stays false. [updateContext] and [resumeNetwork]
+     * never set it, and once config state has been received it is never true again.
      */
     public val isInitializing: Boolean
         get() = initializing.get() && !store.hasReceivedConfigSet
@@ -256,6 +259,13 @@ public class ConfigDirectorClient internal constructor(
     /**
      * Connects to ConfigDirector to retrieve config evaluations. Until initialization succeeds,
      * every config returns the in-code default value passed to the accessor.
+     *
+     * If the connection fails or is interrupted with a transient error, such as a network error or
+     * a server error, the client keeps trying to connect. If ConfigDirector rejects a streaming
+     * connection or a poll (a 4xx answer other than 429, such as a 401 for a client SDK key it does
+     * not accept), the client logs an error and keeps retrying with longer waits, from about a
+     * minute up to an hour. In [ConnectionMode.POLLING] the next poll waits the longer of
+     * [ConnectionOptions.pollingIntervalMillis] and that wait.
      *
      * A context whose [ConfigDirectorContext.kind] is invalid, or whose [ConfigDirectorContext.id],
      * [ConfigDirectorContext.name] or [ConfigDirectorContext.traits] is over its size limit, is
@@ -276,7 +286,7 @@ public class ConfigDirectorClient internal constructor(
 
     /**
      * Connects to ConfigDirector to retrieve config evaluations, calling [callback] on the main
-     * thread once the client is ready or the attempt times out.
+     * thread once the client is ready, the attempt times out, or ConfigDirector rejects it.
      *
      * A context whose [ConfigDirectorContext.kind] is invalid, or whose [ConfigDirectorContext.id],
      * [ConfigDirectorContext.name] or [ConfigDirectorContext.traits] is over its size limit, is
@@ -313,7 +323,8 @@ public class ConfigDirectorClient internal constructor(
 
     /**
      * Updates the user's context and re-evaluates every config against it, calling [callback] on
-     * the main thread once the new context has taken effect or the attempt times out.
+     * the main thread once the new context has taken effect, the attempt times out, or ConfigDirector
+     * rejects it.
      *
      * A context whose [ConfigDirectorContext.kind] is invalid, or whose [ConfigDirectorContext.id],
      * [ConfigDirectorContext.name] or [ConfigDirectorContext.traits] is over its size limit, is
@@ -556,9 +567,9 @@ public class ConfigDirectorClient internal constructor(
 
     /**
      * Reconnects a connection paused by [pauseNetwork] with the context last given to [initialize]
-     * or [updateContext], calling [callback] on the main thread once the client is ready again or
-     * the attempt times out. In [ConnectionMode.OFFLINE], which has no connection, it only calls
-     * [callback].
+     * or [updateContext], calling [callback] on the main thread once the client is ready again, the
+     * attempt times out, or ConfigDirector rejects it. In [ConnectionMode.OFFLINE], which has no
+     * connection, it only calls [callback].
      */
     public fun resumeNetwork(callback: CompletionCallback) {
         launchThenCallBack(callback) { resumeNetwork() }
@@ -649,11 +660,19 @@ public class ConfigDirectorClient internal constructor(
         val startedAt = System.nanoTime()
 
         try {
-            transport.connect(context ?: ConfigDirectorContext.empty(), timeoutMillis, reason) { configSet ->
+            transport.connect(
+                context ?: ConfigDirectorContext.empty(),
+                timeoutMillis,
+                reason,
+                onConnectionRejected = ::reportRejectedConnection,
+            ) { configSet ->
                 store.handleConfigSet(configSet, attempt)
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
+        } catch (rejection: ConnectionRejectedException) {
+            reportRejectedConnection(rejection)
+            return
         } catch (failure: Exception) {
             if (failure.endsInitializing()) {
                 initializing.set(false)
@@ -675,6 +694,11 @@ public class ConfigDirectorClient internal constructor(
                     "return their default value until the connection succeeds."
             }
         }
+    }
+
+    private fun reportRejectedConnection(rejection: ConnectionRejectedException) {
+        initializing.set(false)
+        logger.error(rejection) { "The connection was rejected." }
     }
 
     private fun Exception.endsInitializing(): Boolean = when (this) {
@@ -718,8 +742,11 @@ public class ConfigDirectorClient internal constructor(
 
 internal typealias TelemetryFactory = (options: TransportOptions) -> TelemetryClient
 
-internal fun telemetryFor(options: TransportOptions): TelemetryClient =
-    TelemetryEventCollector(HttpEventReporter(options), options.logger)
+internal fun telemetryFor(options: TransportOptions): TelemetryClient = TelemetryEventCollector(
+    HttpEventReporter(options),
+    options.logger,
+    TelemetryOptions(clock = options.clock, randomFraction = options.randomFraction),
+)
 
 internal typealias TransportFactory = (mode: LiveConnectionMode, options: TransportOptions) -> Transport
 

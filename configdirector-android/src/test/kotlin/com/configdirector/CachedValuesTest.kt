@@ -134,7 +134,6 @@ class CachedValuesTest {
         logger = logger,
         pollingIntervalMillis = pollingIntervalMillis,
         httpClient = httpClient,
-        retryDelayMillis = retryDelayMillis,
     )
 
     /** A launch that connected and kept its values on the device, then closed, as an earlier app run. */

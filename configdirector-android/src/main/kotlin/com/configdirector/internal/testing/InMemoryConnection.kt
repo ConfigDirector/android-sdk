@@ -21,6 +21,7 @@ import com.configdirector.internal.encodeNativeValues
 import com.configdirector.internal.lifecycle.AppLifecycleObserver
 import com.configdirector.internal.lifecycle.NoLifecycleObserver
 import com.configdirector.internal.transport.ConnectionFailedException
+import com.configdirector.internal.transport.ConnectionRejectedException
 import com.configdirector.internal.transport.SdkMetaContext
 import com.configdirector.internal.transport.Transport
 import com.configdirector.internal.transport.toSdkMetaContext
@@ -334,6 +335,7 @@ public class InMemoryConnection(
             context: ConfigDirectorContext,
             timeoutMillis: Long,
             reason: ConnectReason,
+            onConnectionRejected: (ConnectionRejectedException) -> Unit,
             onConfigSet: (ConfigSet) -> Unit,
         ) = this@InMemoryConnection.connect(context, timeoutMillis, reason, onConfigSet)
 

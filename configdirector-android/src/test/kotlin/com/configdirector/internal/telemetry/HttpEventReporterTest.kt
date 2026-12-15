@@ -76,7 +76,7 @@ class HttpEventReporterTest {
 
         val outcome = reporter().report(report(listOf(evaluation("dark-mode"), evaluation("dark-mode"))))
 
-        assertThat(outcome).isEqualTo(ReportOutcome.SUCCEEDED)
+        assertThat(outcome).isEqualTo(TelemetryReportOutcome.Accepted)
         val request = request()
         assertThat(request.method).isEqualTo("POST")
         assertThat(request.path).isEqualTo("/client/telemetry/v1")
@@ -158,7 +158,7 @@ class HttpEventReporterTest {
     fun `sends nothing when nothing was collected`() = runBlocking<Unit> {
         val outcome = reporter().report(report(emptyList()))
 
-        assertThat(outcome).isEqualTo(ReportOutcome.SUCCEEDED)
+        assertThat(outcome).isEqualTo(TelemetryReportOutcome.NothingToReport)
         assertThat(server.requestCount).isEqualTo(0)
     }
 
@@ -263,7 +263,7 @@ class HttpEventReporterTest {
             ),
         )
 
-        assertThat(outcome).isEqualTo(ReportOutcome.SUCCEEDED)
+        assertThat(outcome).isEqualTo(TelemetryReportOutcome.Accepted)
         val aggregatedEvents = JSONObject(request().body.readUtf8()).getJSONObject("aggregatedEvents")
         assertThat(aggregatedEvents.getJSONArray("evaluatedConfig").length()).isEqualTo(0)
         assertThat(aggregatedEvents.getJSONArray("invalidContext").getJSONObject(0).getInt("count")).isEqualTo(1)
@@ -293,7 +293,7 @@ class HttpEventReporterTest {
 
         val outcome = reporter().report(report(events = emptyList(), trackedEvents = listOf(trackedEvent("first"))))
 
-        assertThat(outcome).isEqualTo(ReportOutcome.SUCCEEDED)
+        assertThat(outcome).isEqualTo(TelemetryReportOutcome.Accepted)
         val payload = JSONObject(request().body.readUtf8())
         assertThat(payload.getJSONObject("discreteEvents").getJSONArray("trackedEvents").length()).isEqualTo(1)
         assertThat(payload.getJSONObject("aggregatedEvents").getJSONArray("evaluatedConfig").length()).isEqualTo(0)
@@ -319,17 +319,26 @@ class HttpEventReporterTest {
     }
 
     @Test
-    fun `stops reporting after a status retrying cannot fix`() = runBlocking<Unit> {
+    fun `keeps reporting after a rejected report`() = runBlocking<Unit> {
         server.enqueue(MockResponse().setResponseCode(401))
+        server.enqueue(MockResponse())
         val reporter = reporter()
 
         val first = reporter.report(report(listOf(evaluation("dark-mode"))))
         val second = reporter.report(report(listOf(evaluation("dark-mode"))))
 
-        assertThat(first).isEqualTo(ReportOutcome.FAILED_FATALLY)
-        assertThat(second).isEqualTo(ReportOutcome.FAILED_FATALLY)
-        assertThat(server.requestCount).isEqualTo(1)
-        assertThat(logger.messagesContaining("No more telemetry data will be sent")).hasSize(1)
+        assertThat(first).isEqualTo(TelemetryReportOutcome.Rejected("status 401"))
+        assertThat(second).isEqualTo(TelemetryReportOutcome.Accepted)
+        assertThat(server.requestCount).isEqualTo(2)
+    }
+
+    @Test
+    fun `logs nothing of its own for a rejected report`() = runBlocking<Unit> {
+        server.enqueue(MockResponse().setResponseCode(401))
+
+        reporter().report(report(listOf(evaluation("dark-mode"))))
+
+        assertThat(logger.messages).isEmpty()
     }
 
     @Test
@@ -341,8 +350,8 @@ class HttpEventReporterTest {
         val first = reporter.report(report(listOf(evaluation("dark-mode"))))
         val second = reporter.report(report(listOf(evaluation("dark-mode"))))
 
-        assertThat(first).isEqualTo(ReportOutcome.FAILED)
-        assertThat(second).isEqualTo(ReportOutcome.SUCCEEDED)
+        assertThat(first).isEqualTo(TelemetryReportOutcome.AnotherFailure)
+        assertThat(second).isEqualTo(TelemetryReportOutcome.Accepted)
     }
 
     @Test
@@ -354,8 +363,8 @@ class HttpEventReporterTest {
         val first = reporter.report(report(listOf(evaluation("dark-mode"))))
         val second = reporter.report(report(listOf(evaluation("dark-mode"))))
 
-        assertThat(first).isEqualTo(ReportOutcome.FAILED)
-        assertThat(second).isEqualTo(ReportOutcome.SUCCEEDED)
+        assertThat(first).isEqualTo(TelemetryReportOutcome.AnotherFailure)
+        assertThat(second).isEqualTo(TelemetryReportOutcome.Accepted)
         assertThat(server.requestCount).isEqualTo(2)
     }
 
@@ -367,7 +376,6 @@ class HttpEventReporterTest {
 
         assertThat(logger.messagesContaining("WARN: [EventReporter]")).hasSize(1)
         assertThat(logger.messagesContaining("status 413")).hasSize(1)
-        assertThat(logger.messagesContaining("No more telemetry data will be sent")).isEmpty()
     }
 
     @Test
@@ -379,8 +387,8 @@ class HttpEventReporterTest {
         val first = reporter.report(report(listOf(evaluation("dark-mode"))))
         val second = reporter.report(report(listOf(evaluation("dark-mode"))))
 
-        assertThat(first).isEqualTo(ReportOutcome.FAILED)
-        assertThat(second).isEqualTo(ReportOutcome.SUCCEEDED)
+        assertThat(first).isEqualTo(TelemetryReportOutcome.AnotherFailure)
+        assertThat(second).isEqualTo(TelemetryReportOutcome.Accepted)
     }
 
     @Test
@@ -389,7 +397,7 @@ class HttpEventReporterTest {
 
         val outcome = reporter(timeoutMillis = 200).report(report(listOf(evaluation("dark-mode"))))
 
-        assertThat(outcome).isEqualTo(ReportOutcome.FAILED)
+        assertThat(outcome).isEqualTo(TelemetryReportOutcome.AnotherFailure)
         assertThat(logger.messagesContaining("Timed out after 200ms")).hasSize(1)
     }
 

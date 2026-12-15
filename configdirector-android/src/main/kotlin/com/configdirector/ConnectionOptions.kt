@@ -27,9 +27,9 @@ public class ConnectionOptions internal constructor(
     /**
      * How long initialization and context updates wait for config state.
      *
-     * The operation may still succeed after it elapses, as long as nothing unrecoverable happens:
-     * streaming keeps reconnecting, and polling tries again on [pollingIntervalMillis]. Not used in
-     * [ConnectionMode.OFFLINE].
+     * The operation may still succeed after it elapses, because the client keeps retrying:
+     * streaming keeps reconnecting, and polling tries again on [pollingIntervalMillis], or later
+     * after ConfigDirector rejects a poll. Not used in [ConnectionMode.OFFLINE].
      */
     public val timeoutMillis: Long,
 

@@ -141,6 +141,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  * failure, including through a later context change that succeeds. Until then flags resolve to the
  * config state received earlier, or to their in-code default values when there is none.
  *
+ * When ConfigDirector rejects the connection or a poll (a 4xx answer other than 429, such as a 401
+ * for a client SDK key it does not accept), initialization or the context change fails the same way
+ * at once, without waiting for the timeout. The client keeps retrying with longer waits, from about a
+ * minute up to an hour, and the provider emits a ready event when a retry is accepted, so the
+ * application recovers without a restart once the cause is repaired.
+ *
  * A context change that succeeds emits no ready event: the OpenFeature SDK moves the status from
  * reconciling to ready by itself. Neither does a connection the client resumes after the app comes
  * back from the background, since the status stayed ready while it was paused.

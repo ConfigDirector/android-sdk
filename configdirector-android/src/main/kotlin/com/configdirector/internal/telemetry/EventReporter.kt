@@ -4,10 +4,8 @@ import com.configdirector.ConfigDirectorContext
 import com.configdirector.internal.toJson
 import com.configdirector.internal.transport.TransportOptions
 import com.configdirector.internal.transport.await
-import com.configdirector.internal.transport.isFatalHttpStatus
 import com.configdirector.warn
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
@@ -26,19 +24,9 @@ internal data class EventReport(
         get() = snapshot.isEmpty && invalidContextSubmissionSummaries.isEmpty() && trackedEvents.isEmpty()
 }
 
-internal enum class ReportOutcome {
-    SUCCEEDED,
-    FAILED,
-
-    /** The server rejected the report in a way retrying cannot fix, so nothing more should be sent. */
-    FAILED_FATALLY,
-}
-
 /** Turns collected events into a report the ConfigDirector server accepts, and sends it. */
 internal interface EventReporter {
-    suspend fun report(report: EventReport): ReportOutcome
-
-    fun close()
+    suspend fun report(report: EventReport): TelemetryReportOutcome
 }
 
 /**
@@ -53,11 +41,9 @@ internal class HttpEventReporter(
 ) : EventReporter {
 
     private val url = options.endpoint(PATH)
-    private val stopped = AtomicBoolean(false)
 
-    override suspend fun report(report: EventReport): ReportOutcome {
-        if (stopped.get()) return ReportOutcome.FAILED_FATALLY
-        if (report.isEmpty) return ReportOutcome.SUCCEEDED
+    override suspend fun report(report: EventReport): TelemetryReportOutcome {
+        if (report.isEmpty) return TelemetryReportOutcome.NothingToReport
 
         val aggregatedEvaluations = EventQueueSnapshot(
             startTime = report.snapshot.startTime,
@@ -66,15 +52,7 @@ internal class HttpEventReporter(
             droppedCount = report.snapshot.droppedCount,
         ).aggregated()
 
-        val outcome = send(boundedBodyOf(aggregatedEvaluations, report))
-        if (outcome == ReportOutcome.FAILED_FATALLY) {
-            stopped.set(true)
-        }
-        return outcome
-    }
-
-    override fun close() {
-        stopped.set(true)
+        return send(boundedBodyOf(aggregatedEvaluations, report))
     }
 
     private fun boundedBodyOf(aggregatedEvaluations: List<AggregatedEvent>, report: EventReport): String {
@@ -132,7 +110,7 @@ internal class HttpEventReporter(
             payload(evaluations, droppedEvaluationCount, report)
     }
 
-    private suspend fun send(body: String): ReportOutcome {
+    private suspend fun send(body: String): TelemetryReportOutcome {
         val request = Request.Builder()
             .url(url)
             .post(body.toRequestBody(JSON))
@@ -144,38 +122,26 @@ internal class HttpEventReporter(
             options.logger.warn {
                 "[EventReporter] Timed out after ${timeoutMillis}ms sending telemetry data."
             }
-            return ReportOutcome.FAILED
+            return TelemetryReportOutcome.AnotherFailure
         } catch (failure: IOException) {
             options.logger.warn(failure) { "[EventReporter] Error attempting to send telemetry data" }
-            return ReportOutcome.FAILED
+            return TelemetryReportOutcome.AnotherFailure
         }
 
         val status = response.use { it.code }
 
-        return when {
-            status in 200..299 -> ReportOutcome.SUCCEEDED
-            status == REPORT_TOO_LARGE_STATUS -> {
-                options.logger.warn {
-                    "[EventReporter] The telemetry endpoint responded with status $status. The events " +
-                        "in this report were discarded."
-                }
-                ReportOutcome.FAILED
+        if (status == REPORT_TOO_LARGE_STATUS) {
+            options.logger.warn {
+                "[EventReporter] The telemetry endpoint responded with status $status. The events " +
+                    "in this report were discarded."
             }
-            status.isFatalHttpStatus() -> {
-                options.logger.warn {
-                    "[EventReporter] Received a fatal status response ($status) from the telemetry " +
-                        "endpoint. No more telemetry data will be sent."
-                }
-                ReportOutcome.FAILED_FATALLY
-            }
-            else -> ReportOutcome.FAILED
         }
+        return outcomeOfAnAnsweredReport(status)
     }
 
     private companion object {
         private const val PATH = "client/telemetry/v1"
         private const val DEFAULT_TIMEOUT_MILLIS = 5_000L
-        private const val REPORT_TOO_LARGE_STATUS = 413
         private val JSON = "application/json".toMediaType()
     }
 }

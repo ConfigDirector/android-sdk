@@ -11,6 +11,7 @@ internal class OfflineTransport(private val configs: Map<String, ConfigState>) :
         context: ConfigDirectorContext,
         timeoutMillis: Long,
         reason: ConnectReason,
+        onConnectionRejected: (ConnectionRejectedException) -> Unit,
         onConfigSet: (ConfigSet) -> Unit,
     ) {
         onConfigSet(ConfigSet(configs, ConfigSetKind.FULL))

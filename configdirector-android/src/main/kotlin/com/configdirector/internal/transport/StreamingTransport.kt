@@ -17,10 +17,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONException
@@ -35,11 +34,21 @@ internal class StreamingTransport(private val options: TransportOptions) : Trans
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val streaming = AtomicReference<Job?>(null)
     private val closed = AtomicBoolean(false)
+    private val rejectionsLock = Any()
+    private var rejectionsInARow = 0
+
+    private class Stream(
+        val connected: CompletableDeferred<Unit>,
+        val onConnectionRejected: (ConnectionRejectedException) -> Unit,
+    ) {
+        val applicationAskedForTheRequest = AtomicBoolean(true)
+    }
 
     override suspend fun connect(
         context: ConfigDirectorContext,
         timeoutMillis: Long,
         reason: ConnectReason,
+        onConnectionRejected: (ConnectionRejectedException) -> Unit,
         onConfigSet: (ConfigSet) -> Unit,
     ) {
         if (closed.get()) return
@@ -47,9 +56,10 @@ internal class StreamingTransport(private val options: TransportOptions) : Trans
         disconnect()
 
         val connected = CompletableDeferred<Unit>()
-        val client = EventSourceClient(options.httpClient, configuration(context, connected))
+        val stream = Stream(connected, onConnectionRejected)
+        val client = EventSourceClient(options.httpClient, configuration(context, stream))
         val job = scope.launch {
-            client.events().collect { handle(it, connected, onConfigSet) }
+            client.events().collect { handle(it, stream, onConfigSet) }
             connected.completeExceptionally(
                 ConnectionFailedException(
                     "The connection ended and will not be retried.",
@@ -59,14 +69,13 @@ internal class StreamingTransport(private val options: TransportOptions) : Trans
         }
         streaming.getAndSet(job)?.cancel()
 
-        try {
-            withTimeout(timeoutMillis) { connected.await() }
-        } catch (timeout: TimeoutCancellationException) {
-            throw ConnectionFailedException(
-                "Connection timed out after ${timeoutMillis}ms.",
-                isUnrecoverable = false,
+        val connectCallTimedOut = withTimeoutOrNull(timeoutMillis) { connected.await() } == null
+        if (connectCallTimedOut) {
+            connected.completeExceptionally(
+                ConnectionFailedException("Connection timed out after ${timeoutMillis}ms.", isUnrecoverable = false),
             )
         }
+        connected.await()
     }
 
     override fun disconnect() {
@@ -81,25 +90,26 @@ internal class StreamingTransport(private val options: TransportOptions) : Trans
 
     private fun configuration(
         context: ConfigDirectorContext,
-        connected: CompletableDeferred<Unit>,
+        stream: Stream,
     ) = EventSourceClient.Configuration(
         url = url,
         method = "POST",
         body = options.payload(context).toRequestBody(JSON),
-        shouldReconnect = { shouldReconnect(it, connected) },
-        reconnectDelayMillis = ::reconnectDelayMillis,
+        reconnectDelayMillis = { reconnection -> reconnectDelayMilliseconds(reconnection, stream) },
         stallTimeoutMillis = options.stallTimeoutMillis,
+        clock = options.clock,
     )
 
     private fun handle(
         event: EventSourceEvent,
-        connected: CompletableDeferred<Unit>,
+        stream: Stream,
         onConfigSet: (ConfigSet) -> Unit,
     ) {
         when (event) {
             is EventSourceEvent.Open -> {
                 options.logger.debug { "[StreamingTransport] Connected" }
-                connected.complete(Unit)
+                synchronized(rejectionsLock) { rejectionsInARow = 0 }
+                stream.connected.complete(Unit)
             }
 
             is EventSourceEvent.Message -> dispatch(event.message.data, onConfigSet)
@@ -110,43 +120,52 @@ internal class StreamingTransport(private val options: TransportOptions) : Trans
         }
     }
 
-    private fun shouldReconnect(
-        reconnection: EventSourceReconnection,
-        connected: CompletableDeferred<Unit>,
-    ): Boolean {
-        val status = reconnection.statusCode
-        if (status == null || !status.isFatalHttpStatus()) return true
-
-        val failure = fatalFailure(status, reconnection.cause)
-        // Nobody is waiting on a connection that already opened, so the failure has to be logged
-        // rather than handed to the caller of connect.
-        if (!connected.completeExceptionally(failure)) {
-            options.logger.error { "[StreamingTransport] ${failure.message}" }
+    private fun reconnectDelayMilliseconds(reconnection: EventSourceReconnection, stream: Stream): Long {
+        val retry = synchronized(rejectionsLock) {
+            retryOfAFailedRequest(
+                requestRejected = isRejectionStatus(reconnection.statusCode),
+                rejectionsInARowBefore = rejectionsInARow,
+                failedAttemptsInARow = reconnection.attempt,
+                applicationAskedForTheRequest = stream.applicationAskedForTheRequest.getAndSet(false),
+                randomFraction = options.randomFraction(),
+            ).also { rejectionsInARow = it.rejectionsInARow }
         }
-        return false
+
+        return when (retry) {
+            is RetryOfAFailedRequest.RejectionReportedInFull -> {
+                val rejection = ConnectionRejectedException(
+                    "Connection failed with status: ${reconnection.statusCode}. The client will try again in " +
+                        "${waitInWords(retry.waitMilliseconds)}.",
+                    checkNotNull(reconnection.statusCode),
+                )
+                val rejectionAnswersTheConnectCall = stream.connected.completeExceptionally(rejection)
+                if (!rejectionAnswersTheConnectCall) stream.onConnectionRejected(rejection)
+                retry.waitMilliseconds
+            }
+
+            is RetryOfAFailedRequest.RejectionLoggedAsAWarning -> {
+                options.logger.warn {
+                    "[StreamingTransport] Connection failed with status: ${reconnection.statusCode} again. The " +
+                        "client will try again in ${waitInWords(retry.waitMilliseconds)}."
+                }
+                retry.waitMilliseconds
+            }
+
+            is RetryOfAFailedRequest.AnotherFailure -> {
+                logReconnectAttempt(reconnection.attempt, retry.waitMilliseconds)
+                retry.waitMilliseconds
+            }
+        }
     }
 
-    private fun fatalFailure(status: Int, cause: Throwable?) = ConnectionFailedException(
-        "Connection failed with status: $status." +
-            cause?.let { " Error: $it." }.orEmpty() +
-            " This is an unrecoverable error, will not attempt to reconnect.",
-        isUnrecoverable = true,
-        statusCode = status,
-    )
+    private fun logReconnectAttempt(attempt: Int, waitMilliseconds: Long) {
+        val message = { "[StreamingTransport] Scheduling reconnect attempt #$attempt in ${waitMilliseconds}ms." }
 
-    private fun reconnectDelayMillis(reconnection: EventSourceReconnection): Long {
-        val delayMillis = options.retryDelayMillis(reconnection.attempt)
-        val message = {
-            "[StreamingTransport] Scheduling reconnect attempt #${reconnection.attempt} in " +
-                "${delayMillis}ms."
-        }
-
-        if (reconnection.attempt <= QUIET_ATTEMPTS) {
+        if (attempt <= QUIET_ATTEMPTS) {
             options.logger.info(message = message)
         } else {
             options.logger.warn(message = message)
         }
-        return delayMillis
     }
 
     private fun dispatch(data: String, onConfigSet: (ConfigSet) -> Unit) {

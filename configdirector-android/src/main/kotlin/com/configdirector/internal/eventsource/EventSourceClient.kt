@@ -1,11 +1,11 @@
 package com.configdirector.internal.eventsource
 
+import com.configdirector.internal.Clock
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
@@ -42,6 +42,7 @@ internal class EventSourceClient(
         val shouldReconnect: (EventSourceReconnection) -> Boolean = { true },
         val reconnectDelayMillis: (EventSourceReconnection) -> Long = { DEFAULT_RECONNECT_MILLIS },
         val stallTimeoutMillis: Long = DEFAULT_STALL_TIMEOUT_MILLIS,
+        val clock: Clock = Clock.REAL_TIME,
     )
 
     private class Outcome(val statusCode: Int?, val cause: Throwable?, val didOpen: Boolean)
@@ -77,7 +78,7 @@ internal class EventSourceClient(
             if (outcome.statusCode == NO_CONTENT) break
             if (!configuration.shouldReconnect(reconnection)) break
 
-            delay(
+            configuration.clock.waitFor(
                 configuration.reconnectDelayMillis(reconnection)
                     .coerceIn(0, MAX_RECONNECT_MILLIS),
             )

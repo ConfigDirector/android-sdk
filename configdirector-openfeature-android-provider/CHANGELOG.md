@@ -17,6 +17,34 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A report holds at most 1,000 tracked events and 1,000 evaluations, so in practice it stays under
   the limit and is sent as before; the bound is a safeguard. The change is in
   `com.configdirector:android-sdk`, which this release will require.
+- A streaming connection or a poll that ConfigDirector rejects, meaning it answers with a 4xx status
+  other than 429 such as a 401 for a client SDK key it does not accept or a 404, no longer ends the
+  connection for the life of the provider. The provider now keeps retrying on a rejection schedule
+  whose steps are 1, 2, 4, 8, 16 and 32 minutes, then 60 minutes every time, counted by the
+  rejections in a row, and it starts over at the first step once a connection opens or a poll is
+  accepted. In polling mode the next poll after a rejected one waits the longer of the polling
+  interval and the rejection wait. When a retry is accepted the provider emits `ProviderReady` and
+  serves the configs' values, so an application recovers without a restart once the cause is
+  repaired. The change is in `com.configdirector:android-sdk`, which this release will require.
+- The first rejection in a row is reported as before: initialization fails at once with
+  `ProviderNotReadyError`, the provider reports the error status and an error is logged. The logged
+  message now names the status and the next wait, for example 'Connection failed with status: 401.
+  The client will try again in 45 seconds.', where it said the error was unrecoverable. In polling
+  mode the message still carries ConfigDirector's answer in parentheses. Each later rejection in a
+  row logs one warning naming the next wait.
+- Every wait before a new streaming connection attempt, after a rejection or after any other
+  failure, is now a random length between half its step and the whole step, so clients that lost
+  their connection together do not all come back together: the first reconnect after a network
+  failure comes after 1 to 2 seconds where it came after exactly 2.
+- A telemetry report that ConfigDirector rejects, meaning it answers with a 4xx status other than
+  413 and 429, no longer ends telemetry for the life of the provider. The provider now pauses
+  telemetry for the wait of the same schedule, counted by the rejected reports in a row: it discards
+  the telemetry it holds, collects and sends nothing during the pause, then collects again and
+  reports one flush interval later. The count starts over once a report is accepted. Evaluations and
+  tracked events during a pause are not reported and are not counted as dropped. Each rejected
+  report logs one warning naming the pause, for example 'A telemetry report was rejected with status
+  401. Telemetry is paused for 45 seconds.' A report rejected while the provider is closing logs the
+  warning without a pause.
 
 ## [1.8.0] - 2026-11-25
 

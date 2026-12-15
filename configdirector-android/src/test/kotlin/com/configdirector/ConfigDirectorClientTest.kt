@@ -3,10 +3,12 @@ package com.configdirector
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import com.configdirector.internal.Clock
 import com.configdirector.internal.ConfigSet
 import com.configdirector.internal.ConfigSetKind
 import com.configdirector.internal.ConfigState
 import com.configdirector.internal.ConfigType
+import com.configdirector.internal.transport.ConnectionRejectedException
 import com.configdirector.internal.transport.PollingTransport
 import com.configdirector.internal.transport.StreamingTransport
 import com.configdirector.internal.transport.Transport
@@ -18,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
@@ -69,10 +72,11 @@ class ConfigDirectorClientTest {
                 context: ConfigDirectorContext,
                 timeoutMillis: Long,
                 reason: ConnectReason,
+                onConnectionRejected: (ConnectionRejectedException) -> Unit,
                 onConfigSet: (ConfigSet) -> Unit,
             ) {
                 connectReasons += reason
-                transport.connect(context, timeoutMillis, reason, onConfigSet)
+                transport.connect(context, timeoutMillis, reason, onConnectionRejected, onConfigSet)
             }
         }
     }
@@ -84,6 +88,7 @@ class ConfigDirectorClientTest {
                 context: ConfigDirectorContext,
                 timeoutMillis: Long,
                 reason: ConnectReason,
+                onConnectionRejected: (ConnectionRejectedException) -> Unit,
                 onConfigSet: (ConfigSet) -> Unit,
             ) {
                 throw IllegalStateException("The transport broke.")
@@ -112,6 +117,7 @@ class ConfigDirectorClientTest {
                 context: ConfigDirectorContext,
                 timeoutMillis: Long,
                 reason: ConnectReason,
+                onConnectionRejected: (ConnectionRejectedException) -> Unit,
                 onConfigSet: (ConfigSet) -> Unit,
             ) {
                 when (reason) {
@@ -119,7 +125,7 @@ class ConfigDirectorClientTest {
                     ConnectReason.CONTEXT_UPDATE -> initializationOnConfigSet?.invoke(darkModeTurnedOff)
                     ConnectReason.NETWORK_RESUME -> Unit
                 }
-                transport.connect(context, timeoutMillis, reason, onConfigSet)
+                transport.connect(context, timeoutMillis, reason, onConnectionRejected, onConfigSet)
             }
         }
     }
@@ -132,11 +138,10 @@ class ConfigDirectorClientTest {
         logger = logger,
         pollingIntervalMillis = pollingIntervalMillis,
         httpClient = httpClient,
-        retryDelayMillis = retryDelayMillis,
     )
 
     private fun TransportOptions.reconnectingAfter(
-        retryDelayMillis: Long,
+        reconnectWaitMilliseconds: Long,
         stallTimeoutMillis: Long = this.stallTimeoutMillis,
     ) = TransportOptions(
         clientSdkKey = clientSdkKey,
@@ -146,8 +151,8 @@ class ConfigDirectorClientTest {
         logger = logger,
         pollingIntervalMillis = pollingIntervalMillis,
         httpClient = httpClient,
-        retryDelayMillis = { retryDelayMillis },
         stallTimeoutMillis = stallTimeoutMillis,
+        clock = Clock { delay(reconnectWaitMilliseconds) },
     )
 
     @Before
@@ -1427,10 +1432,11 @@ class ConfigDirectorClientTest {
                             context: ConfigDirectorContext,
                             timeoutMillis: Long,
                             reason: ConnectReason,
+                            onConnectionRejected: (ConnectionRejectedException) -> Unit,
                             onConfigSet: (ConfigSet) -> Unit,
                         ) {
                             connectedContexts += context
-                            transport.connect(context, timeoutMillis, reason, onConfigSet)
+                            transport.connect(context, timeoutMillis, reason, onConnectionRejected, onConfigSet)
                         }
                     }
                 },
@@ -1559,7 +1565,7 @@ class ConfigDirectorClientTest {
         client.initialize()
 
         assertThat(client.isReady).isFalse()
-        assertThat(logger.messagesContaining("An error occurred during initialization")).hasSize(1)
+        assertThat(logger.messagesContaining("The connection was rejected.")).hasSize(1)
     }
 
     @Test

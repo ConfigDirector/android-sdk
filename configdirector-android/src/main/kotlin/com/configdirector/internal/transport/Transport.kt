@@ -17,6 +17,7 @@ internal interface Transport {
         context: ConfigDirectorContext,
         timeoutMillis: Long,
         reason: ConnectReason,
+        onConnectionRejected: (ConnectionRejectedException) -> Unit,
         onConfigSet: (ConfigSet) -> Unit,
     )
 

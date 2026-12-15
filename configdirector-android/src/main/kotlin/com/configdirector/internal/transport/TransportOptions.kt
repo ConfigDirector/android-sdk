@@ -6,8 +6,10 @@ import com.configdirector.ConfigDirectorWrapperApi
 import com.configdirector.Metadata
 import com.configdirector.SdkIdentity
 import com.configdirector.internal.ClientSession
+import com.configdirector.internal.Clock
 import com.configdirector.internal.eventsource.DEFAULT_STALL_TIMEOUT_MILLIS
 import com.configdirector.internal.toJson
+import kotlin.random.Random
 import org.json.JSONObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -53,9 +55,9 @@ internal class TransportOptions(
     val logger: ConfigDirectorLogger,
     val pollingIntervalMillis: Long,
     val httpClient: OkHttpClient,
-    /** How long to wait before the reconnection attempt numbered [attempt], counting from 1. */
-    val retryDelayMillis: (attempt: Int) -> Long = ::exponentialRetryDelayMillis,
     val stallTimeoutMillis: Long = DEFAULT_STALL_TIMEOUT_MILLIS,
+    val clock: Clock = Clock.REAL_TIME,
+    val randomFraction: () -> Double = { Random.nextDouble() },
 ) {
     fun endpoint(path: String): HttpUrl =
         baseUrl.trimEnd('/').plus("/").plus(path).toHttpUrl()
@@ -73,9 +75,3 @@ internal class TransportOptions(
         return payload.toString()
     }
 }
-
-/** 2^9 seconds is a little over 8 minutes, which caps the backoff to under 10. */
-private const val MAX_EXPONENTIAL_ATTEMPT = 9
-
-internal fun exponentialRetryDelayMillis(attempt: Int): Long =
-    1_000L shl attempt.coerceIn(0, MAX_EXPONENTIAL_ATTEMPT)

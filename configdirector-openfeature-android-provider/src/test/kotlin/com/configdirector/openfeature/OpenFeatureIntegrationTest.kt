@@ -64,20 +64,25 @@ class OpenFeatureIntegrationTest {
         closed.url("/").toString().also { closed.shutdown() }
     }
 
-    private fun provider(timeoutMillis: Long = 3_000, baseUrl: String = server.baseUrl) = ConfigDirectorProvider(
+    private fun provider(
+        timeoutMillis: Long = 3_000,
+        baseUrl: String = server.baseUrl,
+        mode: ConnectionMode = ConnectionMode.STREAMING,
+    ) = ConfigDirectorProvider(
         RuntimeEnvironment.getApplication(),
         "client-sdk-key",
         ClientOptions.build {
             logger(SilentLogger)
             connection {
+                mode(mode)
                 baseUrl(baseUrl)
                 timeoutMillis(timeoutMillis)
             }
         },
     )
 
-    private fun waitFor(description: String, condition: () -> Boolean) {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+    private fun waitFor(description: String, timeoutSeconds: Long = 5, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
         while (System.nanoTime() < deadline) {
             if (condition()) return
             Thread.sleep(10)
@@ -310,6 +315,42 @@ class OpenFeatureIntegrationTest {
         }
 
     @Test
+    fun `reports an error status, not a fatal one, when ConfigDirector rejects the client SDK key`() =
+        runBlocking<Unit> {
+            server.status = 401
+
+            OpenFeatureAPI.setProviderAndWait(provider(), proContext)
+
+            val status = OpenFeatureAPI.getStatus()
+            assertThat(status).isInstanceOf(OpenFeatureStatus.Error::class.java)
+            assertThat((status as OpenFeatureStatus.Error).error)
+                .isInstanceOf(OpenFeatureError.ProviderNotReadyError::class.java)
+        }
+
+    @Test
+    fun `reports ready on the client's own retry after ConfigDirector rejected the client SDK key, never fatal`() =
+        runBlocking<Unit> {
+            server.status = 401
+            val statuses = CopyOnWriteArrayList<OpenFeatureStatus>()
+            val errorEvents = CopyOnWriteArrayList<OpenFeatureProviderEvents.ProviderError>()
+            val readyEvents = CopyOnWriteArrayList<OpenFeatureProviderEvents.ProviderReady>()
+            collectors.launch { OpenFeatureAPI.statusFlow.collect { statuses += it } }
+            collectors.launch { OpenFeatureAPI.observe<OpenFeatureProviderEvents.ProviderError>().collect { errorEvents += it } }
+            collectors.launch { OpenFeatureAPI.observe<OpenFeatureProviderEvents.ProviderReady>().collect { readyEvents += it } }
+            OpenFeatureAPI.setProviderAndWait(provider(), proContext)
+            server.status = 200
+
+            waitFor("the ready event of the client's own retry", timeoutSeconds = FIRST_RETRY_DEADLINE_SECONDS) {
+                readyEvents.isNotEmpty() && OpenFeatureAPI.getStatus() == OpenFeatureStatus.Ready
+            }
+
+            assertThat(statuses.filterIsInstance<OpenFeatureStatus.Fatal>()).isEmpty()
+            assertThat(errorEvents.map { it.eventDetails?.errorCode }).containsExactly(ErrorCode.PROVIDER_NOT_READY)
+            assertThat(OpenFeatureAPI.getClient().getBooleanDetails("dark-mode", false).variant)
+                .isEqualTo("dark-mode-pro")
+        }
+
+    @Test
     fun `reports a stale status and serves the kept values while ConfigDirector is unreachable`() = runBlocking<Unit> {
         earlierLaunch()
 
@@ -368,3 +409,5 @@ class OpenFeatureIntegrationTest {
 /** `cached-values:` followed by the SHA-384 hex digest of the client SDK key `client-sdk-key`. */
 private const val CACHED_VALUES_KEY =
     "cached-values:413a432c249a7e19dc13b66b45b49c7fade321156fada7d5e40a2e27962c232fb0a8bf9a3ea6fe841422933c8ee4a354"
+
+private const val FIRST_RETRY_DEADLINE_SECONDS = 65L

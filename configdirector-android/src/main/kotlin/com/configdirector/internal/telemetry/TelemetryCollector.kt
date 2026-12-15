@@ -2,17 +2,19 @@ package com.configdirector.internal.telemetry
 
 import com.configdirector.ConfigDirectorContext
 import com.configdirector.ConfigDirectorLogger
+import com.configdirector.internal.Clock
 import com.configdirector.internal.ContextSizeLimit
+import com.configdirector.internal.transport.telemetryPauseAfterARejectedReport
+import com.configdirector.internal.transport.waitInWords
 import com.configdirector.warn
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -22,6 +24,8 @@ internal class TelemetryOptions(
     val flushIntervalMillis: Long = 30_000,
     val initialFlushDelayMillis: Long = 5_000,
     val queueLimit: Int = 1_000,
+    val clock: Clock = Clock.REAL_TIME,
+    val randomFraction: () -> Double = { Random.nextDouble() },
 )
 
 /**
@@ -71,37 +75,54 @@ internal class TelemetryEventCollector(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flushes = Mutex()
     private val context = AtomicReference<ConfigDirectorContext?>(null)
-    private val timer = AtomicReference<Job?>(null)
-    private val collecting = AtomicBoolean(true)
-    private val closed = AtomicBoolean(false)
+    private val scheduleLock = Any()
+    private var flushLoopWait: Job? = null
+    private var rejectedReportsInARow = 0
+
+    @Volatile
+    private var pausedAfterARejectedReport = false
+
+    @Volatile
+    private var closed = false
+
+    private sealed class FollowUpOfTheReport {
+        object NothingMore : FollowUpOfTheReport()
+
+        class ThePauseBegan(val rejectionInWords: String, val pauseMilliseconds: Long) : FollowUpOfTheReport()
+
+        class RejectionAfterClose(val rejectionInWords: String) : FollowUpOfTheReport()
+    }
 
     init {
-        startTimer(options.initialFlushDelayMillis)
+        synchronized(scheduleLock) { flushAfterLocked(options.initialFlushDelayMillis) }
     }
 
     /** What has been collected but not yet reported. */
     val pendingEventCount: Int get() = queue.pendingCount
 
+    private val isCollecting: Boolean
+        get() = !closed && !pausedAfterARejectedReport
+
     override fun evaluatedConfig(event: EvaluatedConfigEvent) {
-        if (!collecting.get()) return
+        if (!isCollecting) return
 
         queue.push(event)
     }
 
     override fun recordInvalidContextKind(contextKindSample: String) {
-        if (!collecting.get()) return
+        if (!isCollecting) return
 
         invalidContextSubmissions.recordInvalidContextKind(contextKindSample)
     }
 
     override fun recordContextOverSizeLimit(limit: ContextSizeLimit) {
-        if (!collecting.get()) return
+        if (!isCollecting) return
 
         invalidContextSubmissions.recordOverSizeLimit(limit)
     }
 
     override fun trackedEvent(admission: TrackedEventAdmission) {
-        if (!collecting.get()) return
+        if (!isCollecting) return
 
         trackedEventQueue.add(admission).forEach { warning ->
             logger.warn {
@@ -112,40 +133,34 @@ internal class TelemetryEventCollector(
     }
 
     override fun updateContext(context: ConfigDirectorContext?) {
-        if (closed.get()) return
+        if (closed) return
 
-        val pending = takeReport()
+        val heldTelemetry = takeHeldTelemetry()
         this.context.set(context)
-        scope.launch { send(pending) }
-
-        restartTimer()
+        scope.launch { flushNowThenOnTheInterval(heldTelemetry) }
     }
 
     override suspend fun flush() {
-        if (closed.get()) return
-
-        send(takeReport())
-        restartTimer()
+        flushNowThenOnTheInterval(takeHeldTelemetry())
     }
 
     override fun close() {
-        if (closed.getAndSet(true)) return
+        synchronized(scheduleLock) {
+            if (closed) return
+            closed = true
+            flushLoopWait?.cancel()
+            flushLoopWait = null
+        }
+        val heldTelemetry = takeHeldTelemetry()
 
-        collecting.set(false)
-        timer.getAndSet(null)?.cancel()
-
-        val pending = takeReport()
         scope.launch {
-            send(pending)
-            reporter.close()
-            queue.clear()
-            invalidContextSubmissions.clear()
-            trackedEventQueue.clear()
+            flushHeldTelemetry(heldTelemetry)
+            discardHeldTelemetry()
             scope.cancel()
         }
     }
 
-    private fun takeReport(): EventReport? =
+    private fun takeHeldTelemetry(): EventReport? =
         EventReport(
             queue.takeSnapshot(),
             invalidContextSubmissions.takeSummaries(),
@@ -153,47 +168,112 @@ internal class TelemetryEventCollector(
             context.get(),
         ).takeUnless { it.isEmpty }
 
-    /** Sends after whatever is already in flight, so batches reach the server in the order they
-     * were collected. */
-    private suspend fun send(report: EventReport?) {
-        if (report == null) return
-
-        val outcome = flushes.withLock { reporter.report(report) }
-        if (outcome == ReportOutcome.FAILED_FATALLY) {
-            stopCollecting()
-        }
-    }
-
-    private fun stopCollecting() {
-        collecting.set(false)
-        timer.getAndSet(null)?.cancel()
+    private fun discardHeldTelemetry() {
         queue.clear()
         invalidContextSubmissions.clear()
         trackedEventQueue.clear()
-        reporter.close()
-
-        logger.warn {
-            "[TelemetryEventCollector] Received a fatal error while reporting telemetry. No longer " +
-                "collecting events."
-        }
     }
 
-    private fun restartTimer() {
-        if (collecting.get() && !closed.get()) {
-            startTimer(options.flushIntervalMillis)
+    private suspend fun flushNowThenOnTheInterval(heldTelemetry: EventReport?) {
+        synchronized(scheduleLock) {
+            if (!isCollecting) return
+            flushLoopWait?.cancel()
+            flushLoopWait = null
         }
+        flushHeldTelemetry(heldTelemetry)
     }
 
-    private fun startTimer(firstDelayMillis: Long) {
-        val started = scope.launch {
-            var next = firstDelayMillis
-            while (isActive) {
-                delay(next)
-                send(takeReport())
-                next = options.flushIntervalMillis
+    private suspend fun flushHeldTelemetry(heldTelemetry: EventReport?) {
+        val followUp = flushes.withLock {
+            val outcomeOfReporting = outcomeOfReporting(heldTelemetry)
+            synchronized(scheduleLock) { scheduleWhatFollowsTheReportLocked(outcomeOfReporting) }
+        }
+
+        when (followUp) {
+            FollowUpOfTheReport.NothingMore -> Unit
+
+            is FollowUpOfTheReport.ThePauseBegan -> {
+                discardHeldTelemetry()
+                logger.warn {
+                    "[TelemetryEventCollector] A telemetry report was rejected with ${followUp.rejectionInWords}. " +
+                        "Telemetry is paused for ${waitInWords(followUp.pauseMilliseconds)}."
+                }
+            }
+
+            is FollowUpOfTheReport.RejectionAfterClose -> logger.warn {
+                "[TelemetryEventCollector] A telemetry report was rejected with ${followUp.rejectionInWords}."
             }
         }
+    }
 
-        timer.getAndSet(started)?.cancel()
+    private fun scheduleWhatFollowsTheReportLocked(
+        outcomeOfReporting: OutcomeOfReportingHeldTelemetry,
+    ): FollowUpOfTheReport = when (val outcome = flushOutcomeOf(outcomeOfReporting, closed, pausedAfterARejectedReport)) {
+        TelemetryReportOutcome.Accepted -> {
+            rejectedReportsInARow = 0
+            flushAfterLocked(options.flushIntervalMillis)
+            FollowUpOfTheReport.NothingMore
+        }
+
+        TelemetryReportOutcome.NothingToReport,
+        TelemetryReportOutcome.AnotherFailure,
+        -> {
+            flushAfterLocked(options.flushIntervalMillis)
+            FollowUpOfTheReport.NothingMore
+        }
+
+        is TelemetryReportOutcome.Rejected -> pauseAfterARejectedReportLocked(outcome.rejectionInWords)
+
+        is RejectedAfterClose -> FollowUpOfTheReport.RejectionAfterClose(outcome.rejectionInWords)
+
+        OvertakenByThePause,
+        AnsweredAfterClose,
+        -> FollowUpOfTheReport.NothingMore
+    }
+
+    private suspend fun outcomeOfReporting(heldTelemetry: EventReport?): OutcomeOfReportingHeldTelemetry {
+        if (heldTelemetry == null) return TelemetryReportOutcome.NothingToReport
+        if (pausedAfterARejectedReport) return OvertakenByThePause
+
+        return try {
+            reporter.report(heldTelemetry)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            val flushOnClose = if (closed) " during close" else ""
+            logger.warn(failure) { "[TelemetryEventCollector] Error flushing telemetry events$flushOnClose" }
+            TelemetryReportOutcome.AnotherFailure
+        }
+    }
+
+    private fun pauseAfterARejectedReportLocked(rejectionInWords: String): FollowUpOfTheReport {
+        val pause = telemetryPauseAfterARejectedReport(
+            rejectedReportsInARowBefore = rejectedReportsInARow,
+            randomFraction = options.randomFraction(),
+        )
+        rejectedReportsInARow = pause.rejectedReportsInARow
+        pausedAfterARejectedReport = true
+        scheduleOnTheFlushLoopLocked(pause.pauseMilliseconds) { collectAgainAfterThePause() }
+        return FollowUpOfTheReport.ThePauseBegan(rejectionInWords, pause.pauseMilliseconds)
+    }
+
+    private fun collectAgainAfterThePause() {
+        discardHeldTelemetry()
+        synchronized(scheduleLock) {
+            pausedAfterARejectedReport = false
+            flushAfterLocked(options.flushIntervalMillis)
+        }
+    }
+
+    private fun flushAfterLocked(waitMilliseconds: Long) {
+        scheduleOnTheFlushLoopLocked(waitMilliseconds) { flushNowThenOnTheInterval(takeHeldTelemetry()) }
+    }
+
+    private fun scheduleOnTheFlushLoopLocked(waitMilliseconds: Long, onceTheWaitEnds: suspend () -> Unit) {
+        flushLoopWait?.cancel()
+        flushLoopWait = scope.launch {
+            options.clock.waitFor(waitMilliseconds)
+            scope.launch { onceTheWaitEnds() }
+        }
     }
 }

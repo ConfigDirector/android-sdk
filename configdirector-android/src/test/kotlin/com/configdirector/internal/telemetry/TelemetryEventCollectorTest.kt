@@ -5,10 +5,14 @@ import com.configdirector.EvaluationReason
 import com.configdirector.RecordingLogger
 import com.configdirector.internal.ContextSizeLimit
 import com.configdirector.internal.ConfigType
+import com.configdirector.internal.ManualClock
 import com.google.common.truth.Truth.assertThat
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Test
@@ -17,23 +21,19 @@ class TelemetryEventCollectorTest {
 
     private class FakeReporter : EventReporter {
         val reports = CopyOnWriteArrayList<EventReport>()
-        val outcome = AtomicReference(ReportOutcome.SUCCEEDED)
-        val closed = AtomicReference(false)
+        val outcome = AtomicReference<TelemetryReportOutcome>(TelemetryReportOutcome.Accepted)
         var whileReporting: () -> Unit = {}
 
-        override suspend fun report(report: EventReport): ReportOutcome {
+        override suspend fun report(report: EventReport): TelemetryReportOutcome {
             reports += report
             whileReporting()
             return outcome.get()
-        }
-
-        override fun close() {
-            closed.set(true)
         }
     }
 
     private val reporter = FakeReporter()
     private val logger = RecordingLogger()
+    private val clock = ManualClock()
     private var collector: TelemetryEventCollector? = null
 
     @After
@@ -50,6 +50,38 @@ class TelemetryEventCollectorTest {
         logger,
         TelemetryOptions(flushIntervalMillis, initialFlushDelayMillis, queueLimit),
     ).also { collector = it }
+
+    private fun collectorOnTheManualClock() = TelemetryEventCollector(
+        reporter,
+        logger,
+        TelemetryOptions(
+            flushIntervalMillis = FLUSH_INTERVAL_MILLISECONDS,
+            initialFlushDelayMillis = INITIAL_FLUSH_DELAY_MILLISECONDS,
+            clock = clock,
+            randomFraction = { RANDOM_FRACTION_OF_THE_SHORTEST_PAUSE },
+        ),
+    ).also { collector = it }
+
+    private suspend fun pausedAfterARejectedFirstReport(): TelemetryEventCollector {
+        val collector = collectorOnTheManualClock()
+        reporter.outcome.set(TelemetryReportOutcome.Rejected("status 401"))
+        collector.evaluatedConfig(evaluation("rejected-before-the-pause"))
+        collector.flush()
+        reporter.outcome.set(TelemetryReportOutcome.Accepted)
+        reporter.reports.clear()
+        return collector
+    }
+
+    private fun endThePause() {
+        clock.endPendingWait(SHORTEST_FIRST_PAUSE_MILLISECONDS)
+        clock.awaitPendingWait(FLUSH_INTERVAL_MILLISECONDS)
+    }
+
+    private fun reportAfterTheFlushInterval(): EventReport {
+        clock.endPendingWait(FLUSH_INTERVAL_MILLISECONDS)
+        waitFor("the report after the flush interval") { reporter.reports.isNotEmpty() }
+        return reporter.reports.first()
+    }
 
     private fun waitFor(description: String, condition: () -> Boolean) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
@@ -121,7 +153,6 @@ class TelemetryEventCollectorTest {
 
         waitFor("the final report") { reporter.reports.isNotEmpty() }
         assertThat(reporter.reports.single().snapshot.events).hasSize(1)
-        waitFor("the reporter to close") { reporter.closed.get() }
     }
 
     @Test
@@ -135,24 +166,9 @@ class TelemetryEventCollectorTest {
     }
 
     @Test
-    fun `stops collecting after a failure retrying cannot fix`() = runBlocking<Unit> {
-        val collector = collector(initialFlushDelayMillis = 5_000)
-        reporter.outcome.set(ReportOutcome.FAILED_FATALLY)
-        collector.evaluatedConfig(evaluation("dark-mode"))
-
-        collector.flush()
-
-        collector.evaluatedConfig(evaluation("welcome-message"))
-        settle()
-        assertThat(collector.pendingEventCount).isEqualTo(0)
-        assertThat(reporter.reports).hasSize(1)
-        assertThat(logger.messagesContaining("No longer collecting events")).hasSize(1)
-    }
-
-    @Test
     fun `keeps collecting after a failure worth retrying`() = runBlocking<Unit> {
         val collector = collector(initialFlushDelayMillis = 5_000)
-        reporter.outcome.set(ReportOutcome.FAILED)
+        reporter.outcome.set(TelemetryReportOutcome.AnotherFailure)
         collector.evaluatedConfig(evaluation("dark-mode"))
         collector.flush()
 
@@ -251,32 +267,6 @@ class TelemetryEventCollectorTest {
     }
 
     @Test
-    fun `collects no invalid context submissions after a failure retrying cannot fix`() = runBlocking<Unit> {
-        val collector = collector(initialFlushDelayMillis = 5_000)
-        reporter.outcome.set(ReportOutcome.FAILED_FATALLY)
-        collector.evaluatedConfig(evaluation("dark-mode"))
-        collector.flush()
-
-        collector.recordInvalidContextKind("Tenant")
-        collector.flush()
-
-        assertThat(reporter.reports).hasSize(1)
-    }
-
-    @Test
-    fun `collects no submissions over a size limit after a failure retrying cannot fix`() = runBlocking<Unit> {
-        val collector = collector(initialFlushDelayMillis = 5_000)
-        reporter.outcome.set(ReportOutcome.FAILED_FATALLY)
-        collector.evaluatedConfig(evaluation("dark-mode"))
-        collector.flush()
-
-        collector.recordContextOverSizeLimit(ContextSizeLimit.NAME)
-        collector.flush()
-
-        assertThat(reporter.reports).hasSize(1)
-    }
-
-    @Test
     fun `reports tracked events when nothing was evaluated`() = runBlocking<Unit> {
         val collector = collector(initialFlushDelayMillis = 5_000)
         collector.trackedEvent(admittedEvent("checkout-completed"))
@@ -359,30 +349,274 @@ class TelemetryEventCollectorTest {
     }
 
     @Test
-    fun `collects no tracked events after a failure retrying cannot fix`() = runBlocking<Unit> {
-        val collector = collector(initialFlushDelayMillis = 5_000)
-        reporter.outcome.set(ReportOutcome.FAILED_FATALLY)
+    fun `discards tracked events collected while a report that is rejected is in flight`() = runBlocking<Unit> {
+        val collector = collectorOnTheManualClock()
+        reporter.outcome.set(TelemetryReportOutcome.Rejected("status 401"))
+        reporter.whileReporting = { collector.trackedEvent(admittedEvent("while-reporting")) }
         collector.trackedEvent(admittedEvent("first"))
         collector.flush()
+        reporter.whileReporting = {}
+        reporter.outcome.set(TelemetryReportOutcome.Accepted)
+        reporter.reports.clear()
+        endThePause()
 
-        collector.trackedEvent(admittedEvent("second"))
-        collector.flush()
+        collector.trackedEvent(admittedEvent("after-the-pause"))
 
-        assertThat(reporter.reports).hasSize(1)
+        assertThat(reportAfterTheFlushInterval().trackedEvents.map { it.name }).containsExactly("after-the-pause")
     }
 
     @Test
-    fun `discards tracked events collected while a report that fails for good is in flight`() = runBlocking<Unit> {
-        val collector = collector(initialFlushDelayMillis = 5_000)
-        reporter.outcome.set(ReportOutcome.FAILED_FATALLY)
-        reporter.whileReporting = { collector.trackedEvent(admittedEvent("while-reporting")) }
-        collector.trackedEvent(admittedEvent("first"))
+    fun `sends no report that waited behind a report rejected into the pause`() = runBlocking<Unit> {
+        val collector = collectorOnTheManualClock()
+        reporter.outcome.set(TelemetryReportOutcome.Rejected("status 401"))
+        lateinit var flushWaitingBehindTheRejectedReport: Job
+        reporter.whileReporting = {
+            reporter.whileReporting = {}
+            collector.evaluatedConfig(evaluation("waiting-behind-the-rejected-report"))
+            flushWaitingBehindTheRejectedReport = launch(Dispatchers.Unconfined) { collector.flush() }
+        }
+        collector.evaluatedConfig(evaluation("rejected"))
 
+        collector.flush()
+        flushWaitingBehindTheRejectedReport.join()
+
+        assertThat(reporter.reports.map { report -> report.snapshot.events.map { it.key } })
+            .containsExactly(listOf("rejected"))
+        assertThat(logger.messagesContaining("[TelemetryEventCollector]")).containsExactly(
+            "WARN: [TelemetryEventCollector] A telemetry report was rejected with status 401. " +
+                "Telemetry is paused for 30 seconds.",
+        )
+    }
+
+    @Test
+    fun `logs one warning naming the status and the pause after a rejected report`() = runBlocking<Unit> {
+        pausedAfterARejectedFirstReport()
+
+        assertThat(logger.messagesContaining("[TelemetryEventCollector]")).containsExactly(
+            "WARN: [TelemetryEventCollector] A telemetry report was rejected with status 401. " +
+                "Telemetry is paused for 30 seconds.",
+        )
+    }
+
+    @Test
+    fun `sends no report before the pause is over`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.evaluatedConfig(evaluation("evaluated-during-the-pause"))
+
+        settle()
+
+        assertThat(clock.pendingWaits).containsExactly(SHORTEST_FIRST_PAUSE_MILLISECONDS)
+        assertThat(reporter.reports).isEmpty()
+    }
+
+    @Test
+    fun `waits one flush interval after the pause ends before reporting`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+
+        clock.endPendingWait(SHORTEST_FIRST_PAUSE_MILLISECONDS)
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        clock.awaitPendingWait(FLUSH_INTERVAL_MILLISECONDS)
+        assertThat(reporter.reports).isEmpty()
+    }
+
+    @Test
+    fun `reports again once the pause that follows a rejected report is over`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        clock.endWhicheverWaitIsPending()
+        clock.awaitWhicheverWaitIsPending()
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        clock.endWhicheverWaitIsPending()
+
+        waitFor("the report after the pause") { reporter.reports.isNotEmpty() }
+        assertThat(reporter.reports.single().snapshot.events.map { it.key }).containsExactly("evaluated-after-the-pause")
+    }
+
+    @Test
+    fun `reports only what was evaluated after the pause ended`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.evaluatedConfig(evaluation("evaluated-during-the-pause"))
+        endThePause()
+
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        assertThat(reportAfterTheFlushInterval().snapshot.events.map { it.key })
+            .containsExactly("evaluated-after-the-pause")
+    }
+
+    @Test
+    fun `reports no invalid context kind recorded during the pause`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.recordInvalidContextKind("Tenant")
+        endThePause()
+
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        assertThat(reportAfterTheFlushInterval().invalidContextSubmissionSummaries).isEmpty()
+    }
+
+    @Test
+    fun `reports no context over a size limit recorded during the pause`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.recordContextOverSizeLimit(ContextSizeLimit.TRAITS)
+        endThePause()
+
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        assertThat(reportAfterTheFlushInterval().invalidContextSubmissionSummaries).isEmpty()
+    }
+
+    @Test
+    fun `reports no tracked event recorded during the pause`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.trackedEvent(admittedEvent("tracked-during-the-pause"))
+        endThePause()
+
+        collector.trackedEvent(admittedEvent("tracked-after-the-pause"))
+
+        assertThat(reportAfterTheFlushInterval().trackedEvents.map { it.name }).containsExactly("tracked-after-the-pause")
+    }
+
+    @Test
+    fun `sends no report for a context update during the pause`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.recordInvalidContextKind("Tenant")
+
+        collector.updateContext(ConfigDirectorContext.build { id("user-submitted-during-the-pause") })
+
+        settle()
+        assertThat(reporter.reports).isEmpty()
+        assertThat(clock.pendingWaits).containsExactly(SHORTEST_FIRST_PAUSE_MILLISECONDS)
+    }
+
+    @Test
+    fun `collects again after a pause that a context update fell in`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.updateContext(ConfigDirectorContext.build { id("user-submitted-during-the-pause") })
+        endThePause()
+
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        assertThat(reportAfterTheFlushInterval().snapshot.events.map { it.key })
+            .containsExactly("evaluated-after-the-pause")
+    }
+
+    @Test
+    fun `reports with the context submitted during the pause once it is over`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        val submittedDuringThePause = ConfigDirectorContext.build { id("user-submitted-during-the-pause") }
+        collector.updateContext(submittedDuringThePause)
+        endThePause()
+
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        assertThat(reportAfterTheFlushInterval().context).isEqualTo(submittedDuringThePause)
+    }
+
+    @Test
+    fun `sends no report for a flush during the pause`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.recordInvalidContextKind("Tenant")
+
+        collector.flush()
+
+        settle()
+        assertThat(reporter.reports).isEmpty()
+        assertThat(clock.pendingWaits).containsExactly(SHORTEST_FIRST_PAUSE_MILLISECONDS)
+    }
+
+    @Test
+    fun `collects again after a pause that a flush fell in`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        collector.flush()
+        endThePause()
+
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        assertThat(reportAfterTheFlushInterval().snapshot.events.map { it.key })
+            .containsExactly("evaluated-after-the-pause")
+    }
+
+    @Test
+    fun `pauses twice as long after a second rejected report in a row`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        endThePause()
+        reporter.outcome.set(TelemetryReportOutcome.Rejected("status 401"))
+        collector.evaluatedConfig(evaluation("evaluated-after-the-pause"))
+
+        clock.endPendingWait(FLUSH_INTERVAL_MILLISECONDS)
+
+        clock.awaitPendingWait(60_000)
+        assertThat(logger.messagesContaining("[TelemetryEventCollector]").last()).isEqualTo(
+            "WARN: [TelemetryEventCollector] A telemetry report was rejected with status 401. " +
+                "Telemetry is paused for 1 minute.",
+        )
+    }
+
+    @Test
+    fun `starts with the shortest pause again after an accepted report`() = runBlocking<Unit> {
+        val collector = pausedAfterARejectedFirstReport()
+        endThePause()
+        collector.evaluatedConfig(evaluation("accepted-after-the-pause"))
+        reportAfterTheFlushInterval()
+        clock.awaitPendingWait(FLUSH_INTERVAL_MILLISECONDS)
+        reporter.outcome.set(TelemetryReportOutcome.Rejected("status 401"))
+        collector.evaluatedConfig(evaluation("rejected-after-an-accepted-report"))
+
+        clock.endPendingWait(FLUSH_INTERVAL_MILLISECONDS)
+
+        clock.awaitPendingWait(SHORTEST_FIRST_PAUSE_MILLISECONDS)
+        assertThat(clock.pendingWaits).containsExactly(SHORTEST_FIRST_PAUSE_MILLISECONDS)
+    }
+
+    @Test
+    fun `keeps the longer pause for a rejection that follows a report that failed another way`() =
+        runBlocking<Unit> {
+            val collector = pausedAfterARejectedFirstReport()
+            endThePause()
+            reporter.outcome.set(TelemetryReportOutcome.AnotherFailure)
+            collector.evaluatedConfig(evaluation("failed-after-the-pause"))
+            reportAfterTheFlushInterval()
+            clock.awaitPendingWait(FLUSH_INTERVAL_MILLISECONDS)
+            reporter.outcome.set(TelemetryReportOutcome.Rejected("status 401"))
+            collector.evaluatedConfig(evaluation("rejected-after-the-failure"))
+
+            clock.endPendingWait(FLUSH_INTERVAL_MILLISECONDS)
+
+            clock.awaitPendingWait(60_000)
+            assertThat(clock.pendingWaits).containsExactly(60_000L)
+        }
+
+    @Test
+    fun `logs a report rejected while closing without a pause`() {
+        val collector = collectorOnTheManualClock()
+        reporter.outcome.set(TelemetryReportOutcome.Rejected("status 401"))
+        collector.evaluatedConfig(evaluation("dark-mode"))
+
+        collector.close()
+
+        waitFor("the rejection of the final report") {
+            logger.messagesContaining("[TelemetryEventCollector]").isNotEmpty()
+        }
+        assertThat(logger.messagesContaining("[TelemetryEventCollector]")).containsExactly(
+            "WARN: [TelemetryEventCollector] A telemetry report was rejected with status 401.",
+        )
+    }
+
+    @Test
+    fun `keeps flushing on the interval after a report that failed unexpectedly`() = runBlocking<Unit> {
+        val collector = collectorOnTheManualClock()
+        reporter.whileReporting = { throw IllegalStateException("The reporter broke.") }
+        collector.evaluatedConfig(evaluation("dark-mode"))
         collector.flush()
         reporter.whileReporting = {}
-        collector.flush()
+        reporter.reports.clear()
 
-        assertThat(reporter.reports).hasSize(1)
+        collector.evaluatedConfig(evaluation("welcome-message"))
+
+        assertThat(reportAfterTheFlushInterval().snapshot.events.map { it.key }).containsExactly("welcome-message")
+        assertThat(logger.messagesContaining("Error flushing telemetry events")).hasSize(1)
     }
 
     private fun admittedEvent(name: String, vararg warnings: TrackedEventWarning) = TrackedEventAdmission.Admitted(
@@ -412,4 +646,11 @@ class TelemetryEventCollectorTest {
         shareId = null,
         variationId = null,
     )
+
+    private companion object {
+        private const val RANDOM_FRACTION_OF_THE_SHORTEST_PAUSE = 0.0
+        private const val INITIAL_FLUSH_DELAY_MILLISECONDS = 5_000L
+        private const val FLUSH_INTERVAL_MILLISECONDS = 10_000L
+        private const val SHORTEST_FIRST_PAUSE_MILLISECONDS = 30_000L
+    }
 }

@@ -9,6 +9,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-15
+
 ### Changed
 
 - The SDK (`android-sdk`) now computes the ids it reports to ConfigDirector for in-code default

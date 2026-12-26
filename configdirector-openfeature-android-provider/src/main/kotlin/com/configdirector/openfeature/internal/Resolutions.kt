@@ -21,6 +21,9 @@ internal fun <T> providerEvaluationFor(
     EvaluationReason.ROLLOUT_SKIPPED_NO_IDENTIFIER ->
         ProviderEvaluation(value, variant = variant, reason = Reason.DEFAULT.name)
 
+    EvaluationReason.PREREQUISITE_NOT_MET ->
+        ProviderEvaluation(value, variant = variant, reason = Reason.DEFAULT.name)
+
     EvaluationReason.CACHED -> ProviderEvaluation(value, variant = variant, reason = Reason.CACHED.name)
 
     EvaluationReason.VALUE_MISSING -> ProviderEvaluation(value, reason = Reason.DEFAULT.name)

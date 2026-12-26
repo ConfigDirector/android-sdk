@@ -9,6 +9,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `EvaluationReason` (`android-sdk`) gains `PREREQUISITE_NOT_MET`: a config's not-met value was
+  returned because the context does not meet the config's prerequisites. Only server SDKs report it,
+  and this SDK reports `FOUND_MATCH` for every value ConfigDirector evaluated for it, but a Kotlin
+  `when` that lists every reason needs a branch for it.
+
 ## [1.12.0] - 2026-12-15
 
 ### Changed

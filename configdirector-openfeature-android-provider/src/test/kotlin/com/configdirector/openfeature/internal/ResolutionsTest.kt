@@ -20,4 +20,19 @@ class ResolutionsTest {
         assertThat(evaluation.reason).isEqualTo("DEFAULT")
         assertThat(evaluation.errorCode).isNull()
     }
+
+    @Test
+    fun `resolves a not-met value with the reason DEFAULT and the variant it was given`() {
+        val evaluation = providerEvaluationFor(
+            "express-pay",
+            EvaluationReason.PREREQUISITE_NOT_MET,
+            "value-id-express-pay-disabled",
+            false,
+        )
+
+        assertThat(evaluation.value).isFalse()
+        assertThat(evaluation.variant).isEqualTo("value-id-express-pay-disabled")
+        assertThat(evaluation.reason).isEqualTo("DEFAULT")
+        assertThat(evaluation.errorCode).isNull()
+    }
 }

@@ -272,6 +272,7 @@ public final class com/configdirector/EvaluationReason : java/lang/Enum {
 	public static final field INVALID_BOOLEAN Lcom/configdirector/EvaluationReason;
 	public static final field INVALID_JSON Lcom/configdirector/EvaluationReason;
 	public static final field INVALID_NUMBER Lcom/configdirector/EvaluationReason;
+	public static final field PREREQUISITE_NOT_MET Lcom/configdirector/EvaluationReason;
 	public static final field ROLLOUT_SKIPPED_NO_IDENTIFIER Lcom/configdirector/EvaluationReason;
 	public static final field TYPE_MISMATCH Lcom/configdirector/EvaluationReason;
 	public static final field VALUE_MISSING Lcom/configdirector/EvaluationReason;

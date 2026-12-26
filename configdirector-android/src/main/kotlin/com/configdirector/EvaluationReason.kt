@@ -15,6 +15,13 @@ public enum class EvaluationReason(
      */
     ROLLOUT_SKIPPED_NO_IDENTIFIER("rollout-skipped-no-identifier"),
 
+    /**
+     * The not-met value was returned because the context does not meet the config's prerequisites.
+     * Server SDKs report it. This SDK never returns it: it reports [FOUND_MATCH] for a value
+     * ConfigDirector evaluated for it.
+     */
+    PREREQUISITE_NOT_MET("prerequisite-not-met"),
+
     /** No state was received for the config key. */
     CONFIG_STATE_MISSING("config-state-missing"),
 

@@ -212,6 +212,12 @@ public class ConfigDirectorClientJavaTest {
   }
 
   @Test
+  public void namesTheReasonForAPrerequisiteThatIsNotMet() {
+    assertThat(EvaluationReason.PREREQUISITE_NOT_MET.getWireName())
+        .isEqualTo("prerequisite-not-met");
+  }
+
+  @Test
   public void pausesAndResumesTheConnection() throws InterruptedException {
     ConfigDirectorClient client = client();
     CountDownLatch initialized = new CountDownLatch(1);

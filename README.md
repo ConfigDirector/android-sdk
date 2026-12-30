@@ -58,13 +58,13 @@ Then add the dependencies to your app module:
 
 ```kotlin
 dependencies {
-    implementation("com.configdirector:android-sdk:1.12.0")
+    implementation("com.configdirector:android-sdk:1.13.0")
 
     // Optional, for Jetpack Compose applications
-    implementation("com.configdirector:android-sdk-compose:1.12.0")
+    implementation("com.configdirector:android-sdk-compose:1.13.0")
 
     // For your tests
-    testImplementation("com.configdirector:android-sdk-testing:1.12.0")
+    testImplementation("com.configdirector:android-sdk-testing:1.13.0")
 }
 ```
 

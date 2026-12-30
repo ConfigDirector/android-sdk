@@ -9,6 +9,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-30
+
 ### Changed
 
 - `EvaluationReason` (`android-sdk`) gains `PREREQUISITE_NOT_MET`: a config's not-met value was

@@ -8,6 +8,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-30
+
 ### Changed
 
 - The provider knows the evaluation reason `PREREQUISITE_NOT_MET`, which returns a config's not-met
